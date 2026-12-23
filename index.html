@@ -352,6 +352,7 @@
     let contas = [];
     let dbConfig = JSON.parse(localStorage.getItem('financas_db_setup')) || { mode: 'local', keys: '', deviceName: 'Meu Dispositivo', geminiKey: '', selic: 10.50 };
     let db = null;
+    let nuvemCarregadaOk = false; // Trava: só permite gravar na nuvem após leitura real do servidor
     const FIREBASE_DOC_ID = "banco_jubal";
     
     let contaAtiva = null;
@@ -737,6 +738,7 @@ function executarDetetiveMatematico() {
     }
 
     async function carregarDados() {
+        nuvemCarregadaOk = false;
         try {
             initDbUI(); let dadosLocais = JSON.parse(localStorage.getItem('financas_v9')) || [];
             let metaLocal = JSON.parse(localStorage.getItem('financas_meta')) || { historico: [] }; atualizarUIMeta(metaLocal);
@@ -746,18 +748,33 @@ function executarDetetiveMatematico() {
                 if (initFirebase()) {
                     let label = document.getElementById('labelMesAno'); if (label) label.innerText = "CONECTANDO NUVEM...";
                     try {
-                        const doc = await db.collection("financas").doc(FIREBASE_DOC_ID).get();
-                        if (doc.exists && doc.data().contas && Array.isArray(doc.data().contas)) {
-                            contas = doc.data().contas; localStorage.setItem('financas_v9', JSON.stringify(contas)); 
-                            if(doc.data().metadados) { localStorage.setItem('financas_meta', JSON.stringify(doc.data().metadados)); atualizarUIMeta(doc.data().metadados); }
-                            if(badge) { badge.innerText = "Sincronizado (Online)"; badge.style.background = "#2ecc71"; }
-                        } else {
-                            if (dadosLocais.length > 0) alert("Nuvem vazia. Usando dados locais.");
-                            contas = dadosLocais; if(badge) { badge.innerText = "Nuvem Vazia"; badge.style.background = "#f1c40f"; badge.style.color = "#000"; }
+                        const doc = await db.collection("financas").doc(FIREBASE_DOC_ID).get({ source: 'server' });
+                        if (doc.metadata && doc.metadata.fromCache) {
+                            throw new Error("Leitura veio do cache local.");
                         }
-                    } catch(e) { contas = dadosLocais; if(badge) { badge.innerText = "Erro na Nuvem"; badge.style.background = "#e74c3c"; } }
-                } else { contas = dadosLocais; if(badge) { badge.innerText = "Chaves Inválidas"; badge.style.background = "#e74c3c"; } }
-            } else { contas = dadosLocais; if(badge) { badge.innerText = "Modo Local (Offline)"; badge.style.background = "#64748b"; } }
+                        if (doc.exists && doc.data().contas && Array.isArray(doc.data().contas)) {
+                            contas = doc.data().contas; localStorage.setItem('financas_v9', JSON.stringify(contas));
+                            if (doc.data().metadados) { localStorage.setItem('financas_meta', JSON.stringify(doc.data().metadados)); atualizarUIMeta(doc.data().metadados); }
+                            nuvemCarregadaOk = true;
+                            if (badge) { badge.innerText = "Sincronizado (Online)"; badge.style.background = "#2ecc71"; badge.style.color = "#fff"; }
+                        } else {
+                            if (dadosLocais.length > 0) alert("Nuvem vazia ou formato inesperado. Gravação automática na nuvem BLOQUEADA. Usando dados locais apenas para leitura.");
+                            contas = dadosLocais; if (badge) { badge.innerText = "Nuvem Vazia (Bloqueado)"; badge.style.background = "#f1c40f"; badge.style.color = "#000"; }
+                        }
+                    } catch (e) {
+                        console.error("Falha ao ler servidor:", e);
+                        contas = dadosLocais;
+                        if (badge) { badge.innerText = "Erro na Nuvem (Somente Local)"; badge.style.background = "#e74c3c"; badge.style.color = "#fff"; }
+                        alert("Não foi possível confirmar os dados no servidor agora. O app abriu em modo somente leitura local e bloqueou o envio automático para proteger sua nuvem.");
+                    }
+                } else {
+                    contas = dadosLocais;
+                    if (badge) { badge.innerText = "Chaves Inválidas (Bloqueado)"; badge.style.background = "#e74c3c"; badge.style.color = "#fff"; }
+                }
+            } else {
+                contas = dadosLocais;
+                if (badge) { badge.innerText = "Modo Local (Offline)"; badge.style.background = "#64748b"; badge.style.color = "#fff"; }
+            }
             iniciarApp();
         } catch (err) { console.error(err); alert("Erro ao carregar dados."); }
     }
@@ -765,7 +782,7 @@ function executarDetetiveMatematico() {
     function iniciarApp() {
         if (contas.length > 0 && !contaAtiva) contaAtiva = contas[0].id;
         const appContainer = document.getElementById('appContainer'); if (appContainer) appContainer.style.display = 'block';
-        verificarPendencias(); limparFL(); salvarEAtualizar();
+        verificarPendencias(); limparFL(); salvarEAtualizar(false);
         if (window.innerWidth < 768) { document.getElementById('btnAbaAssistente').click(); } else { document.getElementById('btnAbaAgenda').click(); }
     }
 
@@ -884,42 +901,52 @@ function executarDetetiveMatematico() {
         });
     }
 
-    async function salvarEAtualizar() {
-    try {
-        verificarRendimentosDiarios();
-        verificarFaturasCartao();
+    async function salvarEAtualizar(sincronizarNuvem = true) {
+        try {
+            const podeGravarLocal = (dbConfig.mode !== 'nuvem') || nuvemCarregadaOk;
+            const podeGravarNuvem = sincronizarNuvem && dbConfig.mode === 'nuvem' && db !== null && nuvemCarregadaOk;
 
-        let metaInfo = { historico: [] };
+            if (podeGravarLocal) {
+                verificarRendimentosDiarios();
+                verificarFaturasCartao();
+            }
 
-        // 1. Preparar os metadados ANTES (se estiver na nuvem)
-        if (dbConfig.mode === 'nuvem' && db !== null) {
-            let metaLocal = JSON.parse(localStorage.getItem('financas_meta')) || { historico: [] };
-            let novoRegistro = { dataHora: new Date().toISOString(), dispositivo: dbConfig.deviceName || 'Meu Dispositivo' };
-            let historicoAtual = metaLocal.historico || [];
-            historicoAtual.unshift(novoRegistro);
-            if (historicoAtual.length > 5) historicoAtual = historicoAtual.slice(0, 5);
-            metaInfo = { historico: historicoAtual };
+            let metaInfo = { historico: [] };
+
+            // 1. Preparar metadados somente se for gravar na nuvem
+            if (podeGravarNuvem) {
+                let metaLocal = JSON.parse(localStorage.getItem('financas_meta')) || { historico: [] };
+                let novoRegistro = { dataHora: new Date().toISOString(), dispositivo: dbConfig.deviceName || 'Meu Dispositivo' };
+                let historicoAtual = metaLocal.historico || [];
+                historicoAtual.unshift(novoRegistro);
+                if (historicoAtual.length > 5) historicoAtual = historicoAtual.slice(0, 5);
+                metaInfo = { historico: historicoAtual };
+            }
+
+            // 2. Salvamento local imediato (somente se não estiver bloqueado por falha na nuvem)
+            if (podeGravarLocal) {
+                localStorage.setItem('financas_v9', JSON.stringify(contas));
+                if (podeGravarNuvem) {
+                    localStorage.setItem('financas_meta', JSON.stringify(metaInfo));
+                    atualizarUIMeta(metaInfo);
+                }
+            } else if (sincronizarNuvem && dbConfig.mode === 'nuvem') {
+                alert("Gravação bloqueada: a leitura inicial da nuvem falhou. Recarregue a página (F5) com internet estável antes de fazer alterações.");
+                return;
+            }
+
+            // 3. Atualizar a interface imediatamente
+            render();
+
+            // 4. Sincronizar com a nuvem apenas após alteração real e leitura confirmada
+            if (podeGravarNuvem) {
+                db.collection("financas").doc(FIREBASE_DOC_ID).set({ contas: contas, metadados: metaInfo })
+                  .catch(e => console.log("Aviso de rede: O Firebase sincronizará em cache.", e));
+            }
+        } catch (err) {
+            console.error("Erro no processamento do salvamento: ", err);
         }
-
-        // 2. SALVAMENTO LOCAL IMEDIATO (Garante que os dados nunca sejam perdidos no celular)
-        localStorage.setItem('financas_v9', JSON.stringify(contas));
-        if (dbConfig.mode === 'nuvem' && db !== null) {
-            localStorage.setItem('financas_meta', JSON.stringify(metaInfo));
-            atualizarUIMeta(metaInfo);
-        }
-
-        // 3. ATUALIZAR A INTERFACE IMEDIATAMENTE (O clique fica instantâneo)
-        render();
-
-        // 4. SINCRONIZAR COM A NUVEM NO MODO BACKGROUND (Sem o 'await')
-        if (dbConfig.mode === 'nuvem' && db !== null) {
-            db.collection("financas").doc(FIREBASE_DOC_ID).set({ contas: contas, metadados: metaInfo })
-              .catch(e => console.log("Aviso de rede: O Firebase sincronizará em cache.", e));
-        }
-    } catch (err) {
-        console.error("Erro no processamento do salvamento: ", err);
     }
-}
 
     function calcularValor() { let campo = document.getElementById('f_valor'); if(!campo) return; let val = campo.value.replace(/\s/g, ''); if (!val || /^\d+$/.test(val) || /^\d+,\d{1,2}$/.test(val)) return; try { let res = Function('"use strict";return (' + val.replace(/\./g, '').replace(/,/g, '.').replace(/[^\d\.\+\-\*\/\(\)]/g, '') + ')')(); if (isFinite(res)) campo.value = parseFloat(res).toFixed(2).replace('.', ','); } catch(e) {} }
     function moverConta(id, dir) { const idx = contas.findIndex(x => x.id === id); const aIdx = dir === 'sobe' ? idx - 1 : idx + 1; if (aIdx >= 0 && aIdx < contas.length) { const t = contas[idx]; contas[idx] = contas[aIdx]; contas[aIdx] = t; salvarEAtualizar(); } }
